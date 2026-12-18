@@ -29,6 +29,12 @@ BEKLEME_SN = 1.0
 DENEME_SAYISI = 4
 SAYFA = ("https://osym.gov.tr/{donem}-bazi-kamu-kurum-ve-kuruluslarinin-kadro-ve-pozisyonlarina-"
          "yerlestirme-yapmak-icin-tercih-kilavuzu-ve-tablolar")
+# ÖSYM Aralık 2026'da adres düzenini değiştirdi: sayfa "kpss-20262-..." oldu, PDF'ler
+# dokuman.osym.gov.tr/web/<yıl>/<ay>/ altına taşındı. Eski ve yeni adres ikisi de denenir.
+def sayfa_adresleri(donem: str) -> list[str]:
+    return [SAYFA.format(donem=donem), SAYFA.format(donem=donem[:4] + "-" + donem[4:])]
+
+
 ONBELLEK = os.path.expanduser("~/osym-onbellek.json")
 
 AYLAR = {"ocak": 1, "şubat": 2, "mart": 3, "nisan": 4, "mayıs": 5, "haziran": 6, "temmuz": 7,
@@ -59,14 +65,17 @@ BASLIK = re.compile(r"KURUM ADI|KADRO-ÜNVAN|İSTİHDAM|HİZMET|SINIFI|ÖSYM KOD
 
 # ---------------------------------------------------------------- indirme
 
-def getir(url: str, ikili: bool = False) -> bytes | str:
-    """ÖSYM sunucusu ara sıra boş yanıt döner; birkaç kez dener."""
+def getir(url: str, ikili: bool = False, son_adres: list | None = None) -> bytes | str:
+    """ÖSYM sunucusu ara sıra boş yanıt döner; birkaç kez dener.
+    son_adres verilirse yönlendirmelerden sonra varılan adres içine yazılır."""
     son: Exception | None = None
     for deneme in range(DENEME_SAYISI):
         try:
             istek = urllib.request.Request(url, headers={"User-Agent": KULLANICI_AJANI})
             with urllib.request.urlopen(istek, timeout=90) as y:
                 veri = y.read()
+                if son_adres is not None:
+                    son_adres[:] = [y.geturl()]
             time.sleep(BEKLEME_SN)
             return veri if ikili else veri.decode("utf-8", "replace")
         except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
@@ -322,17 +331,31 @@ def tercih_tarihleri(yazi: str) -> tuple[str, str] | None:
 
 def donem_oku(donem: str) -> dict | None:
     """Bir dönemin (ör. kpss20261) bütün tablolarını okuyup tek bir rehber kaydı üretir."""
-    sayfa_url = SAYFA.format(donem=donem)
-    sayfa = getir(sayfa_url)
-    pdfler = sorted(set(u.strip() for u in re.findall(
-        r'href="(https://dokuman\.osym\.gov\.tr/pdfdokuman/\d{4}/KPSS/[^"]+?\.pdf)\s*"', sayfa)))
-    tablolar = {DUZEYLER[m.group(1)]: u for u in pdfler if (m := re.search(r"/tablo(\d)_", u))}
+    yil, no = donem[4:8], donem[8:]
+    sayfa_url, tablolar, pdfler = "", {}, []
+    for aday in sayfa_adresleri(donem):
+        vardi: list[str] = []
+        sayfa = getir(aday, son_adres=vardi)
+        # Olmayan dönem adresi "hosgeldiniz.html"e yönlenir ve o sayfa GÜNCEL duyurunun PDF'lerini
+        # taşır; başka dönemin tablolarını bu döneme yazmamak için adres ve başlık denetlenir.
+        if vardi and "hosgeldiniz" in vardi[0]:
+            continue
+        if not re.search(rf"KPSS\s*-?\s*{yil}\s*/\s*{no}\b", sayfa):
+            continue
+        pdfler = sorted(set(u.strip() for u in re.findall(
+            r'href="(https://dokuman\.osym\.gov\.tr/[^"]+?\.pdf)\s*"', sayfa)))
+        tablolar = {DUZEYLER[m.group(1)]: u for u in pdfler
+                    if (m := re.search(r"/tablo[-_]?([123])(?!\d)", u.lower()))}
+        if tablolar:
+            sayfa_url = aday
+            break
     if not tablolar:
         return None
     # Aynı sayfada eski yıllara ait bağlantılar da olabiliyor; yalnızca tablolarla aynı klasöre bak.
     klasor = next(iter(tablolar.values())).rsplit("/", 1)[0]
     pdfler = [u for u in pdfler if u.rsplit("/", 1)[0] == klasor]
-    kilavuz = next((u for u in pdfler if "kilavuz" in u.rsplit("/", 1)[1].lower()), None)
+    kilavuz = next((u for u in pdfler if "kilavuz" in u.rsplit("/", 1)[1].lower()
+                    or "genel-bilgiler" in u.rsplit("/", 1)[1].lower()), None)
     tarihler = tercih_tarihleri(pdf_yazi(getir(kilavuz, True))) if kilavuz else None
     if not tarihler:
         print(f"{donem}: tercih tarihleri okunamadı", file=sys.stderr)
@@ -347,7 +370,7 @@ def donem_oku(donem: str) -> dict | None:
     programlar: dict[str, dict[str, str]] = {}
 
     def dosya_duzeyi(ad: str) -> str:
-        if "onl" in ad:
+        if "onl" in ad or "on-lisans" in ad:
             return "onlisans"
         if "ort" in ad or "alandal" in ad:
             return "lise"
@@ -355,7 +378,7 @@ def donem_oku(donem: str) -> dict | None:
 
     for u in pdfler:
         ad = u.rsplit("/", 1)[1].lower()
-        if "tablo" in ad or "kilavuz" in ad or "yasakli" in ad:
+        if "tablo" in ad or "kilavuz" in ad or "genel-bilgiler" in ad or "yasakli" in ad:
             continue
         if "nitelik" in ad or "ozel" in ad:
             nitelikler.update(nitelik_coz(pdf_yazi(getir(u, True))))
@@ -365,7 +388,6 @@ def donem_oku(donem: str) -> dict | None:
     kullanilan = {k for kd in kadrolar for k in kd["nitelikler"]}
     nitelikler = {k: v for k, v in nitelikler.items() if k in kullanilan}
 
-    yil, no = donem[4:8], donem[8:]
     toplam = sum(k["adet"] for k in kadrolar)
     return {
         "id": "osym-" + donem,
